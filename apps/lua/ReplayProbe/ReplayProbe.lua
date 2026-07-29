@@ -154,7 +154,12 @@ local function captureEnv()
 end
 
 local function captureCar(i)
-  local car = call(ac.getCar, i)
+  -- ac.getCar is a callable table (it also carries ac.getCar.leaderboard), so type() reports
+  -- it as 'table'/'cdata', never 'function'. It must be invoked directly rather than through
+  -- call(), whose type(fn) == 'function' guard would reject it and mark every car
+  -- <unavailable> without ever reading the engine.
+  local ok, car = pcall(ac.getCar, i)
+  if not ok then return { i = i, err = 'getCar error: ' .. tostring(car) } end
   if type(car) ~= 'cdata' and type(car) ~= 'table' then
     return { i = i, err = str(car) }
   end

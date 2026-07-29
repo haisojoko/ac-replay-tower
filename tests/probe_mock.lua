@@ -179,10 +179,19 @@ ac = {
   FolderID = { ACDocuments = 1, Documents = 2, ScriptOrigin = 3 },
   CSPModuleID = { GUI = 'gui' },
   getSim = function() return strict(simBack, 'sim') end,
-  getCar = function(i)
-    if cars[i] == nil then return nil end
-    return strict(cars[i], 'car' .. i)
-  end,
+  -- Real CSP ac.getCar is a callable table (it also exposes ac.getCar.leaderboard), NOT a
+  -- plain function. Model it as one so the harness rejects probe code that assumes a function.
+  getCar = setmetatable({
+    leaderboard = function(i)
+      if cars[i] == nil then return nil end
+      return strict(cars[i], 'car' .. i)
+    end,
+  }, {
+    __call = function(_, i)
+      if cars[i] == nil then return nil end
+      return strict(cars[i], 'car' .. i)
+    end,
+  }),
   getDriverName = function(i)
     return ({ [0] = 'haisojoko', 'Jammy', 'Cheese', 'thriftywalnut' })[i] or ('driver' .. i)
   end,
