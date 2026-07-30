@@ -2,3 +2,4 @@ references/*
 __pycache__/
 *.pyc
 out/
+apps/lua/ReplayTower/timelines/*.tower.json

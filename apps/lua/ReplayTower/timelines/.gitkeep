@@ -1,0 +1,2 @@
+# Drop <race>.tower.json files here (built by tools/timeline.py). The .json files are
+# gitignored — they are regenerable artifacts, not source.
