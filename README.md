@@ -35,6 +35,36 @@ Features being built, in order of priority:
 M0 (in-game probe) is ready to run. The offline pipeline (M1–M2) comes next; the tower app
 itself is M3–M4.
 
+## Building timelines for the tower
+
+Run this once per race week on the gaming PC — it builds a `<race>.tower.json` for every replay
+that doesn't have one yet, drops it into the installed app's `timelines/` folder, and updates the
+`index.json` the app uses to match a replay to its timeline:
+
+```sh
+# New replays since last time — builds only the missing ones:
+python tools/generate_timelines.py --races "<...>/cup-racing-race-processor/inbox" --config "<...>/config.json"
+
+# Or scope to one round/season:
+python tools/generate_timelines.py --replays "<...>/replay/Season23"
+```
+
+- The replay folder and installed-app `timelines/` folder are auto-detected (AC's Documents replay
+  dir; the app via your Steam library). Override with `--replays` / `--out` if needed. Paths you
+  pass are remembered in `tools/generate.local.json`, so afterwards it's just
+  `python tools/generate_timelines.py`.
+- `--races` is optional and can point at the whole `inbox/` (all seasons): each replay is
+  auto-matched to its server `RACE.json` (track + roster + closest session time) for exact lap times
+  and league names; without it, every replay still builds **replay-only** (raw names, lap times
+  accurate to ~30 ms). Not every replay needs a server JSON.
+- Already-built timelines are skipped, so re-running after a new race week is cheap — it only
+  builds the new replays. Add `--dry-run` to preview matches, `--force` to rebuild.
+
+> Future idea: have the CSP app generate a missing timeline itself on load (either by shelling out
+> to this tool or porting the builder to Lua), so no pre-pass is needed. Deferred for now — the
+> builder is Python and parsing the ~190 MB replay in-app is a large, slow job; this one-command
+> pre-pass is the reliable path. See `docs/PLAN.md`.
+
 ## Development
 
 The probe can be smoke-tested off the gaming PC against mocked CSP APIs:

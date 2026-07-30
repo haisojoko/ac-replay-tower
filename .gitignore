@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 out/
 apps/lua/ReplayTower/timelines/*.tower.json
+apps/lua/ReplayTower/timelines/index.json
+tools/generate.local.json

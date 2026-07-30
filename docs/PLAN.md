@@ -221,6 +221,16 @@ race is unrecoverable), banner setting, CM hide-apps-in-replays OFF, hide other 
 wait for AC's replay OSD to auto-hide before recording resumes (or use the hotkey cycle), capture
 settings.
 
+## Future work
+
+- **In-app timeline generation.** Today timelines are built by a one-command pre-pass
+  (`tools/generate_timelines.py`, run per race week) that writes a `.tower.json` for every replay,
+  with or without a server JSON. A future step could have the CSP app build a missing timeline
+  itself on load — either by shelling out to the Python tool (if CSP permits `os.execute` and
+  exposes the replay path) or by porting the parser + builder to Lua. Deferred: parsing the ~190 MB
+  replay in-app is a large, slow job and the pre-pass is reliable, so it's not worth the complexity
+  yet.
+
 ## Risks and mitigations
 
 - **CSP build differences on the gaming PC** — M0 probe first; replay-clock fields and `focusCar`

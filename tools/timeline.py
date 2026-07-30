@@ -41,8 +41,8 @@ LAPPED_BASE = -1000       # gapLeader <= LAPPED_BASE-n encodes "+n L" (n = LAPPE
 HYST_M = 2.0              # a swap needs the challenger >2 m ahead ...
 HYST_SUSTAIN_S = 1.0      # ... held for ~1 s ...
 FORCE_CLEAR_M = 15.0      # ... but a >15 m separation reorders immediately (not a battle)
-OUT_STILL_S = 60.0        # no progress for this long + stationary => OUT
-STILL_SPEED = 1.0         # m/s, "stationary"
+MOVE_EPS_M = 0.5          # progress per sample that still counts as "moving"
+RETIRE_TAIL_S = 30.0      # must be parked this long, through to the end, to count as retired (OUT)
 
 
 @dataclass
@@ -57,6 +57,7 @@ class CarTrack:
     crossings: list[int] = field(default_factory=list)     # crossing frame indices
     disp_laps: list[int] = field(default_factory=list)     # displayed lap times (ms), in order
     fin_sample: int | None = None                          # sample index of final crossing
+    retired_from: int | None = None                        # sample it parked for good (never OUT if None)
 
 
 def _pick_centerline_lap(replay: Replay, race_start_ms: float):
@@ -229,6 +230,21 @@ def prepare(replay: Replay, race: dict | None, config_path: str | None, hz: int)
             if leader_fin is None or t.fin_sample < leader_fin:
                 leader_fin = t.fin_sample
 
+    # retired_from = the sample a non-finisher parks and never moves again through to the end.
+    # This is the ONLY source of OUT: a car off the racing line (frozen progress) or still
+    # circulating after the leader finishes is NOT out.
+    n = len(times_ms)
+    tail = int(RETIRE_TAIL_S * hz)
+    for t in tracks:
+        if t.fin_sample is not None:
+            continue                       # finishers are handled by FIN
+        last_move = seed
+        for i in range(seed + 1, n):
+            if t.u[i] - t.u[i - 1] > MOVE_EPS_M:
+                last_move = i
+        if last_move < n - tail:           # stopped, and stayed stopped to the end
+            t.retired_from = last_move + 1
+
     grid_order = _grid_order(tracks, seed)
     result_order = None
     if race and race.get("Result"):
@@ -270,7 +286,7 @@ def build_timeline(replay: Replay, race: dict | None, config_path: str | None, h
         rows = []
         for rank, slot in enumerate(order):
             t = by_slot[slot]
-            state = _state(t, i, racing, ctx.leader_fin, times_ms)
+            state = _state(t, i, racing)
             lap = _laps_done(t, frames[i])
             if not racing or state == GRID:
                 ga = gl = BLANK
@@ -348,20 +364,15 @@ def _laps_done(t: CarTrack, frame: int) -> int:
     return bisect.bisect_right(t.crossings, frame)
 
 
-def _state(t: CarTrack, i: int, racing: bool, leader_fin, times_ms) -> int:
+def _state(t: CarTrack, i: int, racing: bool) -> int:
     if not racing:
         return GRID
     if t.fin_sample is not None and i >= t.fin_sample:
         return FIN
-    if leader_fin is not None and i >= leader_fin:
-        return OUT          # race is over and this car never completed the distance (retired)
+    if t.retired_from is not None and i >= t.retired_from:
+        return OUT          # parked and stayed parked to the end
     if not t.online[i]:
         return PIT
-    # OUT: no progress for OUT_STILL_S and not moving
-    win = max(1, int(OUT_STILL_S * (len(times_ms) / (times_ms[-1] / 1000.0))))
-    j = max(0, i - win)
-    if i - j >= win and t.u[i] - t.u[j] < 1.0:
-        return OUT
     return RACING
 
 
