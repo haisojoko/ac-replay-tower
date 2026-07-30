@@ -1,0 +1,158 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ReplayTower preview</title>
+<!--
+  M2 step 1h: standalone timeline player. Loads a <race>.tower.json and plays the tower against
+  a time slider so the data + look can be checked on the dev machine before any in-game session.
+  It mirrors the Lua app's runtime exactly: state = pure function of the replay clock (binary
+  search into `samples`), so scrubbing/rewind are correct by construction. Self-contained; open
+  with file:// and pick a tower.json, or drag one onto the window.
+-->
+<style>
+  :root {
+    --bg:#0d0f12; --panel:#15181d; --row:#1b1f26; --row2:#20252e; --edge:#2a3038;
+    --txt:#e8ecf1; --dim:#8a93a0; --accent:#3b82f6; --green:#39d353; --purple:#b060ff;
+    --lead:#ffd23f;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt);
+         font:14px/1.4 "Segoe UI",system-ui,sans-serif; }
+  header { padding:12px 16px; background:var(--panel); border-bottom:1px solid var(--edge);
+           display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  header b { font-size:15px; } header .muted { color:var(--dim); }
+  #drop { border:1px dashed var(--edge); border-radius:8px; padding:6px 12px; cursor:pointer; }
+  #drop:hover { border-color:var(--accent); }
+  .controls { padding:10px 16px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;
+              background:var(--panel); border-bottom:1px solid var(--edge); }
+  button { background:var(--row2); color:var(--txt); border:1px solid var(--edge);
+           border-radius:6px; padding:5px 10px; cursor:pointer; font-size:13px; }
+  button.on { background:var(--accent); border-color:var(--accent); }
+  input[type=range] { flex:1; min-width:220px; accent-color:var(--accent); }
+  .clock { font-variant-numeric:tabular-nums; color:var(--dim); min-width:150px; }
+  main { max-width:720px; margin:18px auto; padding:0 12px; }
+  .tower { background:var(--panel); border:1px solid var(--edge); border-radius:10px;
+           overflow:hidden; }
+  .trow { display:grid; grid-template-columns:34px 1fr 96px 40px; align-items:center;
+          padding:7px 10px; border-bottom:1px solid var(--edge); font-variant-numeric:tabular-nums; }
+  .trow:nth-child(odd){ background:var(--row); } .trow:nth-child(even){ background:var(--row2); }
+  .trow:last-child { border-bottom:0; }
+  .pos { text-align:center; font-weight:700; color:var(--dim); }
+  .name { font-weight:600; letter-spacing:.2px; }
+  .gap { text-align:right; font-weight:600; }
+  .lap { text-align:right; color:var(--dim); font-size:12px; }
+  .state { font-size:10px; color:var(--dim); margin-left:8px; padding:1px 5px; border-radius:4px;
+           border:1px solid var(--edge); }
+  .s-PIT{ color:#ffb454; } .s-OUT{ color:#ff6b6b; } .s-FIN{ color:var(--dim); } .s-GRID{ color:#6cf; }
+  .leader .pos { color:var(--lead); } .leader .name { color:var(--lead); }
+  .pb { color:var(--green); } .rb { color:var(--purple); }
+  .hint { color:var(--dim); text-align:center; margin-top:40px; }
+</style>
+
+<header>
+  <b>ReplayTower</b>
+  <label id="drop">load .tower.json<input id="file" type="file" accept=".json" hidden></label>
+  <span id="meta" class="muted"></span>
+</header>
+<div class="controls">
+  <button id="play">▶ play</button>
+  <span>speed</span>
+  <button class="spd" data-s="0.5">0.5×</button>
+  <button class="spd on" data-s="1">1×</button>
+  <button class="spd" data-s="4">4×</button>
+  <button class="spd" data-s="16">16×</button>
+  <input id="scrub" type="range" min="0" max="1000" value="0">
+  <span id="clock" class="clock">–</span>
+  <button id="gapmode">gap: interval</button>
+</div>
+<main><div id="tower" class="tower"><div class="hint">Load a <code>.tower.json</code> to begin.</div></div></main>
+
+<script>
+"use strict";
+let TL=null, cars={}, lapsByCar={}, frameMs=30, totalMs=0, tMs=0;
+let playing=false, speed=1, gapMode="interval", last=0;
+
+const $=id=>document.getElementById(id);
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const fmtClock=ms=>{const s=ms/1000;const m=(s/60)|0;return `${m}:${(s-60*m).toFixed(1).padStart(4,"0")}`;};
+
+function load(data){
+  TL=data;
+  frameMs=TL.meta.frameMs; totalMs=TL.meta.frameCount*frameMs;
+  cars={}; TL.meta.cars.forEach(c=>cars[c.slot]=c);
+  lapsByCar={};
+  (TL.laps||[]).forEach(l=>{ (lapsByCar[l.car]=lapsByCar[l.car]||[]).push(
+    {t0:l.frame*frameMs, timeMs:l.timeMs, pb:l.pb, rb:l.rb}); });
+  tMs=0; $("scrub").value=0;
+  const m=TL.meta;
+  $("meta").textContent=`${m.track}/${m.trackConfig||""} · ${m.cars.length} cars · ${m.raceLaps||"?"} laps · ${(totalMs/1000|0)}s · ${TL.samples.length} samples`;
+  render();
+}
+
+// binary search: last sample with time <= tMs (mirrors the Lua app)
+function sampleAt(t){
+  const s=TL.samples; let lo=0,hi=s.length-1,ans=0;
+  while(lo<=hi){const mid=(lo+hi)>>1; if(s[mid][0]<=t){ans=mid;lo=mid+1;}else hi=mid-1;}
+  return s[ans];
+}
+function fmtGap(v){
+  if(v===-1) return "";
+  if(v<=-1000) return "+"+(-1000-v)+"L";
+  return "+"+(v/100).toFixed(2);
+}
+function flashLap(slot,t){
+  const ls=lapsByCar[slot]; if(!ls) return null;
+  for(const l of ls) if(t>=l.t0 && t<=l.t0+6000) return l;   // 6 s crossing flash window
+  return null;
+}
+function render(){
+  if(!TL) return;
+  $("scrub").value = totalMs?Math.round(tMs/totalMs*1000):0;
+  $("clock").textContent = `${fmtClock(tMs)} / ${fmtClock(totalMs)}`;
+  const [,rows]=sampleAt(tMs);
+  const states=TL.meta.states||TL.states||{};
+  const html=rows.map((r,idx)=>{
+    const [slot,st,ga,gl,lap]=r;
+    const c=cars[slot]||{name:"?"};
+    const flash=flashLap(slot,tMs);
+    let gapCell, cls="";
+    if(flash){ gapCell=fmtClock(flash.timeMs).replace(/^0:/,""); cls=flash.rb?"rb":(flash.pb?"pb":""); }
+    else gapCell=fmtGap(gapMode==="interval"?ga:gl);
+    const sName=(states[st]||"").toString();
+    return `<div class="trow ${idx===0?"leader":""}">
+      <div class="pos">${idx+1}</div>
+      <div class="name">${c.name}${sName&&sName!=="RACING"?`<span class="state s-${sName}">${sName}</span>`:""}</div>
+      <div class="gap ${cls}">${gapCell}</div>
+      <div class="lap">${lap>0?"L"+lap:""}</div></div>`;
+  }).join("");
+  $("tower").innerHTML=html;
+}
+
+function frame(ts){
+  if(playing){
+    if(last) tMs=clamp(tMs+(ts-last)*speed,0,totalMs);
+    last=ts;
+    if(tMs>=totalMs){ playing=false; $("play").textContent="▶ play"; $("play").classList.remove("on"); }
+    render();
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+$("play").onclick=()=>{ playing=!playing; last=0;
+  $("play").textContent=playing?"⏸ pause":"▶ play"; $("play").classList.toggle("on",playing); };
+$("scrub").oninput=e=>{ tMs=e.target.value/1000*totalMs; render(); };
+$("gapmode").onclick=()=>{ gapMode=gapMode==="interval"?"leader":"interval";
+  $("gapmode").textContent="gap: "+gapMode; render(); };
+document.querySelectorAll(".spd").forEach(b=>b.onclick=()=>{
+  speed=+b.dataset.s; document.querySelectorAll(".spd").forEach(x=>x.classList.remove("on"));
+  b.classList.add("on"); });
+
+function readFile(f){ const r=new FileReader(); r.onload=()=>{ try{load(JSON.parse(r.result));}
+  catch(err){ alert("Not a valid tower.json: "+err); } }; r.readAsText(f); }
+$("file").onchange=e=>e.target.files[0]&&readFile(e.target.files[0]);
+document.ondragover=e=>{e.preventDefault();};
+document.ondrop=e=>{e.preventDefault(); e.dataTransfer.files[0]&&readFile(e.dataTransfer.files[0]);};
+// auto-load ?file=... when served over http(s)
+const q=new URLSearchParams(location.search).get("file");
+if(q) fetch(q).then(r=>r.json()).then(load).catch(()=>{});
+</script>

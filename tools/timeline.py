@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""M2: turn a parsed replay (+ optional server JSON) into a compact <race>.tower.json.
+
+Pipeline: centerline -> per-car windowed progress (geometric unwrap, off-line aware) ->
+running order with swap hysteresis -> time gaps (backward-looking, binary search on the
+progress-vs-time curve) -> row states -> pb/rb lap flags -> compact positional-array schema.
+
+    python tools/timeline.py "<file.acreplay>" [--json "<RACE.json>"] [--config "<config.json>"]
+                             [-o out.tower.json] [--hz 10]
+
+The Lua app is a dumb renderer: everything order/gap/flag related is precomputed per sample so
+the in-game tower is a pure function of the replay clock (scrub/pause/rewind correct for free).
+"""
+
+from __future__ import annotations
+
+import bisect
+import json
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from acreplay import Car, Replay, parse_replay  # noqa: E402
+from centerline import OFFLINE_DIST_M, Centerline, build_from_lap  # noqa: E402
+from laps import (  # noqa: E402
+    detect_race_start,
+    load_server,
+    map_slots_to_names,
+    reconstruct,
+    server_laps_by_name,
+)
+
+# state codes (kept in meta.states so the app/preview can label them)
+GRID, RACING, PIT, OUT, FIN = 0, 1, 2, 3, 4
+STATE_NAMES = {"0": "GRID", "1": "RACING", "2": "PIT", "3": "OUT", "4": "FIN"}
+
+BLANK = -1                # gap column: nothing to show
+LAPPED_BASE = -1000       # gapLeader <= LAPPED_BASE-n encodes "+n L" (n = LAPPED_BASE - value)
+
+HYST_M = 2.0              # a swap needs the challenger >2 m ahead ...
+HYST_SUSTAIN_S = 1.0      # ... held for ~1 s ...
+FORCE_CLEAR_M = 15.0      # ... but a >15 m separation reorders immediately (not a battle)
+OUT_STILL_S = 60.0        # no progress for this long + stationary => OUT
+STILL_SPEED = 1.0         # m/s, "stationary"
+
+
+@dataclass
+class CarTrack:
+    """Per-sample derived data for one occupied car."""
+    slot: int
+    name: str
+    raw: str
+    model: str
+    u: list[float] = field(default_factory=list)          # unwrapped progress (m), per sample
+    online: list[bool] = field(default_factory=list)
+    crossings: list[int] = field(default_factory=list)     # crossing frame indices
+    disp_laps: list[int] = field(default_factory=list)     # displayed lap times (ms), in order
+    fin_sample: int | None = None                          # sample index of final crossing
+
+
+def _pick_centerline_lap(replay: Replay, race_start_ms: float):
+    """Fastest reconstructed lap (>=2) across all cars = a clean flying lap; use its frames."""
+    iv = replay.header.recording_interval_ms
+    best = None  # (lap_ms, car, start_frame, end_frame)
+    for car in replay.occupied_cars:
+        laps = reconstruct(car, iv, race_start_ms)
+        for k in range(1, len(laps)):
+            if best is None or laps[k].time_ms < best[0]:
+                best = (laps[k].time_ms, car, laps[k - 1].frame, laps[k].frame)
+    _, car, a, b = best
+    return car, a, b
+
+
+def _display_names(config_path: str | None, race: dict | None):
+    """raw replay name -> league display name, via the server JSON's GUID and the league config:
+    replay name -> JSON Cars[].Driver.Guid -> config.driverNames[guid]. driverAliases (raw->display)
+    override. Falls back to the raw name when unmapped."""
+    if not config_path or not Path(config_path).exists():
+        return {}
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    guid_display = cfg.get("driverNames") or {}     # guid -> display
+    aliases = cfg.get("driverAliases") or {}        # raw name -> display
+    out = {}
+    for car in (race or {}).get("Cars", []):
+        drv = car.get("Driver", {})
+        nm, guid = drv.get("Name"), str(drv.get("Guid", ""))
+        if nm and guid in guid_display:
+            out[nm] = guid_display[guid]
+    for raw, disp in aliases.items():
+        if isinstance(disp, str):
+            out[raw] = disp
+    return out
+
+
+def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_sample: int):
+    """Windowed projection + geometric unwrap across the sample frames. Off-line samples
+    (pit/teleport) freeze progress. Returns (u_list, online_list); u before seed is None-filled
+    then back-filled with the seed value so pre-race ordering can still use raw position."""
+    L = cl.length
+    n = len(samples_frames)
+    u = [0.0] * n
+    online = [True] * n
+    prev_s = None
+    wraps = 0
+    last_u = 0.0
+    for i in range(seed_sample, n):
+        f = samples_frames[i]
+        x, z = car.x[f], car.z[f]
+        s, dist = cl.project(x, z, around=prev_s, window=40.0)
+        if dist > 5.0:                        # window lost lock (or off-line): re-acquire globally
+            gs, gd = cl.project(x, z, around=None)
+            if gd < dist:
+                s, dist = gs, gd
+        if dist > OFFLINE_DIST_M:
+            online[i] = False
+            u[i] = last_u                     # genuine pit/teleport: freeze progress
+            continue
+        if prev_s is not None and s < prev_s - L / 2:
+            wraps += 1                         # forward wrap across S/F
+        elif prev_s is not None and s > prev_s + L / 2:
+            wraps -= 1                         # backward blip (rare); undo
+        prev_s = s
+        last_u = wraps * L + s
+        u[i] = last_u
+    # Progress is non-decreasing by design (you can't un-drive the track); clamp sub-metre
+    # projection noise and brief spins so ordering and gaps never invert.
+    for i in range(seed_sample + 1, n):
+        if u[i] < u[i - 1]:
+            u[i] = u[i - 1]
+    for i in range(seed_sample):
+        u[i] = u[seed_sample] if n > seed_sample else 0.0
+    return u, online
+
+
+def _anchor(track: CarTrack, samples_frames: list[int], cl: Centerline):
+    """Shift progress so the car's first S/F crossing == 0 (grid sits at negative progress, and
+    every car shares one scale: u = laps_completed*L + arc). A car that never crosses (a lap-1
+    retirement) is anchored by L — the value the first crossing would have had — so it still
+    compares correctly against everyone else."""
+    if track.crossings:
+        j = min(max(bisect.bisect_left(samples_frames, track.crossings[0]), 0), len(track.u) - 1)
+        off = track.u[j]
+    else:
+        off = cl.length
+    track.u = [v - off for v in track.u]
+
+
+def _gap_ms(ahead: CarTrack, times_ms: list[float], i: int, target_u: float):
+    """Backward-looking time gap: now - (time the ahead car was at target_u). Blank until the
+    ahead car's progress curve covers target_u (opening seconds / just-lapped fallbacks)."""
+    u = ahead.u
+    if target_u <= u[0] or target_u > u[i]:
+        return None
+    lo = bisect.bisect_left(u, target_u, 0, i + 1)  # u is non-decreasing over [0, i]
+    if lo <= 0:
+        return None
+    u0, u1 = u[lo - 1], u[lo]
+    t0, t1 = times_ms[lo - 1], times_ms[lo]
+    frac = 0.0 if u1 == u0 else (target_u - u0) / (u1 - u0)
+    t_at = t0 + (t1 - t0) * frac
+    return times_ms[i] - t_at
+
+
+@dataclass
+class Context:
+    """Everything the per-sample builder and the validator need — computed once."""
+    replay: Replay
+    tracks: list[CarTrack]
+    by_slot: dict[int, CarTrack]
+    times_ms: list[float]
+    frames: list[int]
+    seed: int
+    cl: Centerline
+    rs_frame: int
+    rs_ms: float
+    race_laps: int
+    leader_fin: int | None
+    grid_order: list[int]
+    result_order: list[int] | None   # final classification (slots), from JSON Result
+    hz: int
+
+
+def prepare(replay: Replay, race: dict | None, config_path: str | None, hz: int) -> Context:
+    h = replay.header
+    iv = h.recording_interval_ms
+    frame_count = h.num_frames
+    total_ms = frame_count * iv
+    rs_frame, rs_ms = detect_race_start(replay)
+
+    step_ms = 1000 // hz
+    times_ms = [float(t) for t in range(0, int(total_ms), step_ms)]
+    frames = [min(int(round(t / iv)), frame_count - 1) for t in times_ms]
+    seed = bisect.bisect_left(times_ms, rs_ms)   # start racing progress at the green
+
+    # centerline from the fastest clean lap in this replay
+    cl_car, ca, cb = _pick_centerline_lap(replay, rs_ms)
+    cl = build_from_lap(cl_car, ca, cb)
+
+    # merge inputs
+    disp = server_laps_by_name(race) if race else {}
+    slot_names = map_slots_to_names(replay, race) if race else {}
+    name_map = _display_names(config_path, race)
+
+    tracks: list[CarTrack] = []
+    for car in replay.occupied_cars:
+        name = slot_names.get(car.slot, car.driver_name)
+        laps = reconstruct(car, iv, rs_ms)
+        crossings = [lp.frame for lp in laps]
+        # displayed lap times: server JSON exact when present, else reconstructed
+        srv = disp.get(name, [])
+        disp_laps = [srv[k] if k < len(srv) else laps[k].time_ms for k in range(len(laps))]
+        t = CarTrack(
+            slot=car.slot, name=name_map.get(car.driver_name, car.driver_name),
+            raw=car.driver_name, model=car.car_id, crossings=crossings, disp_laps=disp_laps,
+        )
+        t.u, t.online = _car_progress(car, cl, frames, seed)
+        _anchor(t, frames, cl)
+        tracks.append(t)
+
+    by_slot = {t.slot: t for t in tracks}
+    race_laps = (race or {}).get("RaceLaps") or max((len(t.crossings) for t in tracks), default=0)
+
+    # fin_sample = the sample at which a car completes the race distance (finishers only)
+    leader_fin = None
+    for t in tracks:
+        if race_laps and len(t.crossings) >= race_laps:
+            t.fin_sample = bisect.bisect_left(frames, t.crossings[race_laps - 1])
+            if leader_fin is None or t.fin_sample < leader_fin:
+                leader_fin = t.fin_sample
+
+    grid_order = _grid_order(tracks, seed)
+    result_order = None
+    if race and race.get("Result"):
+        slot_of = {t.raw: t.slot for t in tracks}
+        result_order = [slot_of[r["DriverName"]] for r in race["Result"]
+                        if r.get("DriverName") in slot_of]
+        if sorted(result_order) != sorted(by_slot):   # incomplete/duff Result -> ignore
+            result_order = None
+    return Context(replay, tracks, by_slot, times_ms, frames, seed, cl, rs_frame, rs_ms,
+                   race_laps, leader_fin, grid_order, result_order, hz)
+
+
+def sample_order(ctx: Context, i: int, committed: list[int], challenge: dict) -> list[int]:
+    """Running order at sample i: grid order before the green, live progress order (hysteresis-
+    smoothed) during the race, then the frozen final classification once the leader finishes."""
+    if i < ctx.seed:
+        return ctx.grid_order
+    if ctx.leader_fin is not None and ctx.result_order is not None and i >= ctx.leader_fin:
+        return ctx.result_order
+    sustain = max(1, int(HYST_SUSTAIN_S * ctx.hz))
+    return _order_with_hysteresis(ctx.tracks, ctx.by_slot, committed, challenge, i, sustain)
+
+
+def build_timeline(replay: Replay, race: dict | None, config_path: str | None, hz: int) -> dict:
+    ctx = prepare(replay, race, config_path, hz)
+    times_ms, frames, by_slot = ctx.times_ms, ctx.frames, ctx.by_slot
+
+    committed = list(ctx.grid_order)
+    challenge: dict[tuple[int, int], int] = {}
+    frozen_gl: dict[int, int] | None = None   # gapLeader per slot, snapshotted when leader finishes
+    samples = []
+    for i in range(len(times_ms)):
+        racing = i >= ctx.seed
+        finishing = ctx.leader_fin is not None and i >= ctx.leader_fin
+        order = sample_order(ctx, i, committed, challenge)
+        committed = order
+
+        leader = by_slot[order[0]]
+        rows = []
+        for rank, slot in enumerate(order):
+            t = by_slot[slot]
+            state = _state(t, i, racing, ctx.leader_fin, times_ms)
+            lap = _laps_done(t, frames[i])
+            if not racing or state == GRID:
+                ga = gl = BLANK
+            elif finishing and frozen_gl is not None:
+                # once the leader is home, freeze gaps to the classification deficits so nothing
+                # balloons as cars slow on the cooldown lap (final polish is M4's job).
+                gl = frozen_gl.get(slot, BLANK)
+                a = frozen_gl.get(order[rank - 1], BLANK) if rank else 0
+                ga = 0 if rank == 0 else (gl - a if gl >= 0 and a >= 0 else BLANK)
+            else:
+                gl = _encode_gap(_gap_ms(leader, times_ms, i, t.u[i]), leader, t, i)
+                if rank == 0:
+                    ga = 0
+                else:
+                    ahead = by_slot[order[rank - 1]]
+                    ga = _encode_gap(_gap_ms(ahead, times_ms, i, t.u[i]), ahead, t, i)
+            rows.append([slot, state, ga, gl, lap])
+        if finishing and frozen_gl is None:       # capture the moment the leader takes the flag
+            frozen_gl = {row[0]: row[3] for row in rows}
+        samples.append([int(times_ms[i]), rows])
+
+    laps_out = _lap_records(ctx.tracks)
+    fingerprint = _fingerprint(replay, frames)
+    h = replay.header
+    cl = ctx.cl
+    rs_frame = ctx.rs_frame
+    race_laps = ctx.race_laps
+    return {
+        "meta": {
+            "track": h.track, "trackConfig": h.track_config,
+            "frameCount": h.num_frames, "frameMs": h.recording_interval_ms,
+            "raceStartFrame": rs_frame, "sampleHz": hz, "raceLaps": race_laps,
+            "trackLengthM": round(cl.length, 1), "gapUnits": "centiseconds",
+            "lappedEncoding": "gapLeader <= -1000 means +(-1000 - v) L",
+            "fingerprint": fingerprint,
+            "cars": [{"slot": t.slot, "name": t.name, "raw": t.raw, "model": t.model}
+                     for t in ctx.tracks],
+        },
+        "columns": ["car", "state", "gapAhead", "gapLeader", "lap"],
+        "states": STATE_NAMES,
+        "samples": samples,
+        "laps": laps_out,
+    }
+
+
+def _grid_order(tracks: list[CarTrack], seed: int) -> list[int]:
+    """Order at the green: most progress (closest to the line) first."""
+    return [t.slot for t in sorted(tracks, key=lambda t: -t.u[seed])]
+
+
+def _order_with_hysteresis(tracks, by_slot, committed, challenge, i, sustain) -> list[int]:
+    order = list(committed)
+    changed = True
+    while changed:
+        changed = False
+        for k in range(len(order) - 1):
+            a, b = order[k], order[k + 1]
+            ua, ub = by_slot[a].u[i], by_slot[b].u[i]
+            if ub > ua + FORCE_CLEAR_M:                     # decisive: swap now
+                order[k], order[k + 1] = b, a
+                challenge[(a, b)] = 0
+                changed = True
+            elif ub > ua + HYST_M:                          # contested: require sustain
+                challenge[(a, b)] = challenge.get((a, b), 0) + 1
+                if challenge[(a, b)] >= sustain:
+                    order[k], order[k + 1] = b, a
+                    challenge[(a, b)] = 0
+                    changed = True
+            else:
+                challenge[(a, b)] = 0
+    return order
+
+
+def _laps_done(t: CarTrack, frame: int) -> int:
+    return bisect.bisect_right(t.crossings, frame)
+
+
+def _state(t: CarTrack, i: int, racing: bool, leader_fin, times_ms) -> int:
+    if not racing:
+        return GRID
+    if t.fin_sample is not None and i >= t.fin_sample:
+        return FIN
+    if leader_fin is not None and i >= leader_fin:
+        return OUT          # race is over and this car never completed the distance (retired)
+    if not t.online[i]:
+        return PIT
+    # OUT: no progress for OUT_STILL_S and not moving
+    win = max(1, int(OUT_STILL_S * (len(times_ms) / (times_ms[-1] / 1000.0))))
+    j = max(0, i - win)
+    if i - j >= win and t.u[i] - t.u[j] < 1.0:
+        return OUT
+    return RACING
+
+
+def _encode_gap(gap_ms, ahead: CarTrack, follower: CarTrack, i: int):
+    if gap_ms is None:
+        # maybe lapped: express lap deficit if the follower is >=1 lap behind on progress
+        du = ahead.u[i] - follower.u[i]
+        # (only meaningful vs leader; caller passes leader for gapLeader)
+        return BLANK
+    return int(round(gap_ms / 10.0))
+
+
+def _lap_records(tracks: list[CarTrack]) -> list[dict]:
+    records = []
+    for t in tracks:
+        for k, fr in enumerate(t.crossings):
+            if k < len(t.disp_laps):
+                records.append({"car": t.slot, "lap": k + 1, "frame": fr,
+                                "timeMs": t.disp_laps[k]})
+    records.sort(key=lambda r: r["frame"])
+    car_best: dict[int, int] = {}
+    race_best = None
+    for r in records:
+        ms = r["timeMs"]
+        pb = ms < car_best.get(r["car"], 1 << 30)
+        if pb:
+            car_best[r["car"]] = ms
+        rb = race_best is None or ms < race_best
+        if rb:
+            race_best = ms
+        r["pb"], r["rb"] = pb, rb
+    return records
+
+
+def _fingerprint(replay: Replay, frames: list[int]) -> list[dict]:
+    """A few cars' world positions at fixed frames, for unambiguous replay<->timeline matching."""
+    out = []
+    occ = replay.occupied_cars
+    for fr, car in ((3000, occ[len(occ) // 2]), (9000, occ[-1])):
+        if fr < len(car.x):
+            out.append({"frame": fr, "car": car.slot,
+                        "pos": [round(car.x[fr], 2), round(car.y[fr], 2), round(car.z[fr], 2)]})
+    return out
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print(__doc__)
+        return 2
+    replay_path = argv[1]
+    race = load_server(argv[argv.index("--json") + 1]) if "--json" in argv else None
+    config = argv[argv.index("--config") + 1] if "--config" in argv else None
+    hz = int(argv[argv.index("--hz") + 1]) if "--hz" in argv else 10
+    out = argv[argv.index("-o") + 1] if "-o" in argv else "out.tower.json"
+
+    replay = parse_replay(replay_path)
+    tl = build_timeline(replay, race, config, hz)
+    data = json.dumps(tl, separators=(",", ":"))
+    Path(out).write_text(data, encoding="utf-8")
+    mb = len(data) / 1048576
+    print(f"{out}: {mb:.2f} MB  samples={len(tl['samples'])}  laps={len(tl['laps'])}  "
+          f"cars={len(tl['meta']['cars'])}  L={tl['meta']['trackLengthM']} m")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
