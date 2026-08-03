@@ -110,6 +110,9 @@ end
 local FRAME_TOL = 4
 local FP_TOL_M = 5.0
 local FP_FRAME_TOL = 1
+local ROSTER_MIN = 0.7         -- a timeline needs this fraction of its drivers in the live roster;
+                               -- a driver who retired/left early may not surface a name in playback,
+                               -- and frameCount (±FRAME_TOL) already nearly-uniquely IDs the replay
 
 local discovered = nil
 local active = nil
@@ -210,11 +213,16 @@ local function liveRoster()
   return roster
 end
 
-local function rosterMatches(meta, roster)
+local function rosterFraction(meta, roster)
+  local total, hit = 0, 0
   for _, c in ipairs(meta.cars or {}) do
-    if c.raw and roster[c.raw] == nil then return false end
+    if c.raw then
+      total = total + 1
+      if roster[c.raw] ~= nil then hit = hit + 1 end
+    end
   end
-  return true
+  if total == 0 then return 1 end
+  return hit / total
 end
 
 local function match()
@@ -224,14 +232,28 @@ local function match()
   local liveFrames = field(sim, 'replayFrames')
   local roster = liveRoster()
   candidates = {}
+  local closest = nil            -- best same-track near-miss, for a useful "no match" message
   for _, t in ipairs(discovered or {}) do
     local m = t.meta
-    if m.track == liveTrack and isNum(liveFrames) and isNum(m.frameCount)
-        and math.abs(m.frameCount - liveFrames) <= FRAME_TOL and rosterMatches(m, roster) then
-      candidates[#candidates + 1] = t
+    if m.track == liveTrack and isNum(liveFrames) and isNum(m.frameCount) then
+      local dframe = math.abs(m.frameCount - liveFrames)
+      local frac = rosterFraction(m, roster)
+      if dframe <= FRAME_TOL and frac >= ROSTER_MIN then
+        candidates[#candidates + 1] = t
+      elseif closest == nil or dframe < closest.dframe then
+        closest = { dframe = dframe, frac = frac }
+      end
     end
   end
-  if #candidates == 0 then status, statusDetail = 'none', 'no timeline matches this replay'
+  if #candidates == 0 then
+    local detail = 'no timeline matches this replay'
+    if isNum(liveFrames) and closest then
+      detail = string.format('closest on this track: frames off by %d, roster %d%% (need %d%%)',
+        closest.dframe, math.floor(closest.frac * 100 + 0.5), math.floor(ROSTER_MIN * 100 + 0.5))
+    elseif not isNum(liveFrames) then
+      detail = 'replay frame count unavailable yet — press Re-check'
+    end
+    status, statusDetail = 'none', detail
   elseif #candidates == 1 then activate(candidates[1])
   else status, statusDetail = 'ambiguous', (#candidates .. ' timelines match — pick one') end
 end
@@ -341,6 +363,16 @@ local function text(s, size, x, y, colour)
   ui.dwriteDrawText(s, size, vec2(x, y), colour)
 end
 
+-- Track ID -> display name. Strip a leading numeric mod prefix (00_) and known vendor codes
+-- (acu_, ks_, ...) only — never the track's own name (e.g. charlotte_motor_speedway).
+local VENDOR_PREFIX = { acu = true, ks = true, rt = true, rss = true, pyr = true, acf = true, tc = true }
+local function cleanTrack(id)
+  id = tostring(id or ''):gsub('^%d+_', '')
+  local pre, rest = id:match('^(%a+)_(.+)$')
+  if pre and VENDOR_PREFIX[pre:lower()] then id = rest end
+  return (id:gsub('[-_]', ' ')):upper()
+end
+
 local function drawTower()
   local frame = field(sim, 'replayCurrentFrame')
   local frameMs = field(sim, 'replayFrameMs')
@@ -380,10 +412,10 @@ local function drawTower()
   ui.drawRectFilled(vec2(0, hy), vec2(W, hy + headH), C.header)
   ui.drawRectFilled(vec2(0, hy + headH - math.max(2, 2 * sc)), vec2(W, hy + headH), C.gold)
   local m = active.meta
-  local track = tostring(m.track or ''):gsub('^%a+_', ''):gsub('[-_]', ' '):upper()
-  text(track, hfs, hx + 8 * sc, hy + (headH - hfs) / 2, C.ink)
+  text(cleanTrack(m.track), hfs, hx + 8 * sc, hy + (headH - hfs) / 2, C.ink)
   local leadLap = rows[1] and rows[1][5] or 0
-  local lapStr = string.format('LAP %s / %s', leadLap or '-', m.raceLaps or '-')
+  local lapStr = m.timed and string.format('LAP %s', leadLap or '-')
+    or string.format('LAP %s / %s', leadLap or '-', m.raceLaps or '-')
   local lw = call(ui.measureDWriteText, lapStr, hfs)
   text(lapStr, hfs, W - (lw and lw.x or 70) - 8 * sc, hy + (headH - hfs) / 2, C.gold)
   local y = hy + headH + 2 * sc
@@ -428,17 +460,24 @@ local function drawTower()
     if lapMs then
       gapStr, gapCol = fmtLap(lapMs), (rb and C.purple or (pb and C.green or C.ink))
     else
-      local g = gaps[car]
-      local v = g and (settings.gapLeader and g[4] or g[3]) or -1
-      if isLeader and not (g and v ~= -1) then gapStr, gapCol = '', C.ink3
-      else gapStr, gapCol = fmtGap(v), C.ink2 end
+      local lapDown = (leadLap or 0) - (row[5] or 0)
+      if lapDown >= 1 then
+        gapStr, gapCol = '+' .. lapDown .. ' L', C.ink3   -- lapped: show laps down, not a time
+      else
+        local g = gaps[car]
+        local v = g and (settings.gapLeader and g[4] or g[3]) or -1
+        if isLeader and not (g and v ~= -1) then gapStr, gapCol = '', C.ink3
+        else gapStr, gapCol = fmtGap(v), C.ink2 end
+      end
       if stateName == 'PIT' then gapStr, gapCol = 'PIT', C.amber
       elseif stateName == 'OUT' then gapStr, gapCol = 'OUT', C.red end
     end
     local gw = call(ui.measureDWriteText, gapStr, fs)
     text(gapStr, fs, W - (gw and gw.x or 50) - 10 * sc, ty, gapCol)
 
-    if clicked and mouse.x >= 0 and mouse.y >= y and mouse.y < y + rowH then focusOn(car) end
+    if clicked and mouse.x >= 0 and mouse.x <= W and mouse.y >= y and mouse.y < y + rowH then
+      focusOn(car)
+    end
     y = y + rowH
   end
 

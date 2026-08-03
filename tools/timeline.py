@@ -38,6 +38,12 @@ STATE_NAMES = {"0": "GRID", "1": "RACING", "2": "PIT", "3": "OUT", "4": "FIN"}
 BLANK = -1                # gap column: nothing to show
 LAPPED_BASE = -1000       # gapLeader <= LAPPED_BASE-n encodes "+n L" (n = LAPPED_BASE - value)
 
+
+class IncompleteReplay(Exception):
+    """Replay has no complete flying lap to reconstruct the centerline from — a restarted race
+    (recording stops seconds in) or a CM auto-save truncation (recording cut off mid-race). The
+    laps simply aren't in the file, so there's nothing to build; callers should skip, not crash."""
+
 HYST_M = 2.0              # a swap needs the challenger >2 m ahead ...
 HYST_SUSTAIN_S = 1.0      # ... held for ~1 s ...
 FORCE_CLEAR_M = 15.0      # ... but a >15 m separation reorders immediately (not a battle)
@@ -69,6 +75,9 @@ def _pick_centerline_lap(replay: Replay, race_start_ms: float):
         for k in range(1, len(laps)):
             if best is None or laps[k].time_ms < best[0]:
                 best = (laps[k].time_ms, car, laps[k - 1].frame, laps[k].frame)
+    if best is None:
+        raise IncompleteReplay(
+            "no complete lap in replay (restarted or truncated recording)")
     _, car, a, b = best
     return car, a, b
 
@@ -105,8 +114,13 @@ def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_samp
     prev_s = None
     wraps = 0
     last_u = 0.0
+    nf = len(car.x)
     for i in range(seed_sample, n):
         f = samples_frames[i]
+        if f >= nf:                      # car left the session before the replay ended
+            online[i] = False
+            u[i] = last_u
+            continue
         x, z = car.x[f], car.z[f]
         s, dist = cl.project(x, z, around=prev_s, window=40.0)
         if dist > 5.0:                        # window lost lock (or off-line): re-acquire globally
@@ -151,8 +165,10 @@ def _gap_ms(ahead: CarTrack, times_ms: list[float], i: int, target_u: float):
     """Backward-looking time gap: now - (time the ahead car was at target_u). Blank until the
     ahead car's progress curve covers target_u (opening seconds / just-lapped fallbacks)."""
     u = ahead.u
-    if target_u <= u[0] or target_u > u[i]:
-        return None
+    if target_u > u[i]:
+        return 0.0     # follower is level with / just ahead of this car (a live overtake) — show 0
+    if target_u <= u[0]:
+        return None    # this car's tracked history doesn't reach that far back yet (opening laps)
     lo = bisect.bisect_left(u, target_u, 0, i + 1)  # u is non-decreasing over [0, i]
     if lo <= 0:
         return None
@@ -171,6 +187,7 @@ class Context:
     by_slot: dict[int, CarTrack]
     times_ms: list[float]
     frames: list[int]
+    frame_count: int
     seed: int
     cl: Centerline
     rs_frame: int
@@ -185,7 +202,12 @@ class Context:
 def prepare(replay: Replay, race: dict | None, config_path: str | None, hz: int) -> Context:
     h = replay.header
     iv = h.recording_interval_ms
-    frame_count = h.num_frames
+    # The header's num_frames is unreliable: on a restarted/truncated recording (CM auto-save)
+    # it stays inflated past the frames that actually exist in the car streams. The sim only plays
+    # — and reports replayFrames for — the frames that exist, so match on the real playable length
+    # (max across cars; a mid-race leaver has fewer). Using it also drops the dead frozen tail.
+    actual_frames = max((len(c.x) for c in replay.occupied_cars), default=h.num_frames)
+    frame_count = min(h.num_frames, actual_frames)
     total_ms = frame_count * iv
     rs_frame, rs_ms = detect_race_start(replay)
 
@@ -253,8 +275,8 @@ def prepare(replay: Replay, race: dict | None, config_path: str | None, hz: int)
                         if r.get("DriverName") in slot_of]
         if sorted(result_order) != sorted(by_slot):   # incomplete/duff Result -> ignore
             result_order = None
-    return Context(replay, tracks, by_slot, times_ms, frames, seed, cl, rs_frame, rs_ms,
-                   race_laps, leader_fin, grid_order, result_order, hz)
+    return Context(replay, tracks, by_slot, times_ms, frames, frame_count, seed, cl, rs_frame,
+                   rs_ms, race_laps, leader_fin, grid_order, result_order, hz)
 
 
 def sample_order(ctx: Context, i: int, committed: list[int], challenge: dict) -> list[int]:
@@ -317,8 +339,9 @@ def build_timeline(replay: Replay, race: dict | None, config_path: str | None, h
     return {
         "meta": {
             "track": h.track, "trackConfig": h.track_config,
-            "frameCount": h.num_frames, "frameMs": h.recording_interval_ms,
+            "frameCount": ctx.frame_count, "frameMs": h.recording_interval_ms,
             "raceStartFrame": rs_frame, "sampleHz": hz, "raceLaps": race_laps,
+            "timed": not (race and race.get("RaceLaps")),   # timed race: no fixed lap target
             "trackLengthM": round(cl.length, 1), "gapUnits": "centiseconds",
             "lappedEncoding": "gapLeader <= -1000 means +(-1000 - v) L",
             "fingerprint": fingerprint,

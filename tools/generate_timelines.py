@@ -29,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from acreplay import parse_replay  # noqa: E402
-from timeline import build_timeline  # noqa: E402
+from timeline import IncompleteReplay, build_timeline  # noqa: E402
 
 CONFIG_PATH = Path(__file__).resolve().parent / "generate.local.json"
 JSON_TIME_RE = re.compile(r"(\d{4})_(\d{1,2})_(\d{1,2})_(\d{1,2})_(\d{1,2})_RACE", re.I)
@@ -194,7 +194,7 @@ def main(argv: list[str]) -> int:
     print(f"races:   {races_dir or '(none — replay-only)'}"
           f"{f' ({len(jindex)} RACE.json indexed)' if races_dir else ''}\n")
 
-    built = skipped = failed = 0
+    built = skipped = failed = incomplete = 0
     for rp in files:
         target = out / (rp.stem + ".tower.json")
         if target.exists() and not a.force:
@@ -217,6 +217,9 @@ def main(argv: list[str]) -> int:
             built += 1
             print(f"  built  {rp.name}  ({len(tl['samples'])} samples, "
                   f"json={jp.name if jp else 'no'})")
+        except IncompleteReplay as e:
+            incomplete += 1
+            print(f"  skip   {rp.name}: {e}")
         except Exception as e:
             failed += 1
             print(f"  FAIL   {rp.name}: {e}")
@@ -226,7 +229,8 @@ def main(argv: list[str]) -> int:
         print(f"  index.json: {len(index)} timelines")
 
     verb = "would build" if a.dry_run else "built"
-    print(f"\n{verb} {built}, skipped {skipped}, failed {failed}")
+    inc = f", incomplete {incomplete}" if incomplete else ""
+    print(f"\n{verb} {built}, skipped {skipped}{inc}, failed {failed}")
     return 0 if failed == 0 else 1
 
 
