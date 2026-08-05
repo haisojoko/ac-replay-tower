@@ -319,7 +319,15 @@ def build_timeline(replay: Replay, race: dict | None, config_path: str | None, h
                 a = frozen_gl.get(order[rank - 1], BLANK) if rank else 0
                 ga = 0 if rank == 0 else (gl - a if gl >= 0 and a >= 0 else BLANK)
             else:
-                gl = _encode_gap(_gap_ms(leader, times_ms, i, t.u[i]), leader, t, i)
+                # gapLeader: a car a full lap+ behind on progress is "+n L" (progress-based, so it
+                # doesn't flicker at the S/F line the way a crossing-count deficit would); otherwise
+                # the backward time gap to the leader.
+                du = leader.u[i] - t.u[i]
+                laps_behind = int(du // ctx.cl.length) if du > 0 else 0
+                if laps_behind >= 1:
+                    gl = LAPPED_BASE - laps_behind
+                else:
+                    gl = _encode_gap(_gap_ms(leader, times_ms, i, t.u[i]), leader, t, i)
                 if rank == 0:
                     ga = 0
                 else:

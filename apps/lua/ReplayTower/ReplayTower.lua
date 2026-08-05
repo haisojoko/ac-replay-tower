@@ -460,11 +460,15 @@ local function drawTower()
     if lapMs then
       gapStr, gapCol = fmtLap(lapMs), (rb and C.purple or (pb and C.green or C.ink))
     else
-      local lapDown = (leadLap or 0) - (row[5] or 0)
-      if lapDown >= 1 then
-        gapStr, gapCol = '+' .. lapDown .. ' L', C.ink3   -- lapped: show laps down, not a time
+      local g = gaps[car]
+      local glv = g and g[4] or -1
+      if isNum(glv) and glv <= -1000 then
+        -- genuinely lapped (progress-based, from the builder): laps-down to the leader, then the
+        -- time interval to the car directly ahead. "+1 L  +3.45" = a lap down, 3.45s off the car ahead.
+        local ivStr = fmtGap(g and g[3] or -1)
+        gapStr = '+' .. (-1000 - glv) .. ' L' .. (ivStr ~= '' and ('  ' .. ivStr) or '')
+        gapCol = C.ink3
       else
-        local g = gaps[car]
         local v = g and (settings.gapLeader and g[4] or g[3]) or -1
         if isLeader and not (g and v ~= -1) then gapStr, gapCol = '', C.ink3
         else gapStr, gapCol = fmtGap(v), C.ink2 end
