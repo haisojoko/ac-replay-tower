@@ -82,13 +82,20 @@ def _pick_centerline_lap(replay: Replay, race_start_ms: float):
     return car, a, b
 
 
+def _load_jsonc(path: Path) -> dict:
+    """Parse a JSON file that may carry the race-processor's // and # full-line comments."""
+    lines = [ln for ln in path.read_text(encoding="utf-8").splitlines()
+             if not ln.lstrip().startswith(("//", "#"))]
+    return json.loads("\n".join(lines))
+
+
 def _display_names(config_path: str | None, race: dict | None):
     """raw replay name -> league display name, via the server JSON's GUID and the league config:
     replay name -> JSON Cars[].Driver.Guid -> config.driverNames[guid]. driverAliases (raw->display)
     override. Falls back to the raw name when unmapped."""
     if not config_path or not Path(config_path).exists():
         return {}
-    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    cfg = _load_jsonc(Path(config_path))
     guid_display = cfg.get("driverNames") or {}     # guid -> display
     aliases = cfg.get("driverAliases") or {}        # raw name -> display
     out = {}
