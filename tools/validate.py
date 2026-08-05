@@ -49,10 +49,12 @@ def check_progress_monotonic(ctx, c: Checks):
     who = ""
     for t in ctx.tracks:
         for i in range(ctx.seed + 1, len(t.u)):
+            if not t.online[i] or not t.online[i - 1]:
+                continue   # a pit reset / teleport legitimately steps progress back on rejoin
             back = t.u[i - 1] - t.u[i]
             if back > worst:
                 worst, who = back, t.raw
-    c.check("progress non-decreasing from green (per car)",
+    c.check("progress non-decreasing while on track (per car)",
             worst <= TOL_PROGRESS_BACK_M, f"worst backstep {worst:.2f} m ({who}); tol {TOL_PROGRESS_BACK_M}")
 
 

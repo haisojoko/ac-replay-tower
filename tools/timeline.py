@@ -48,6 +48,7 @@ HYST_M = 2.0              # a swap needs the challenger >2 m ahead ...
 HYST_SUSTAIN_S = 1.0      # ... held for ~1 s ...
 FORCE_CLEAR_M = 15.0      # ... but a >15 m separation reorders immediately (not a battle)
 MOVE_EPS_M = 0.5          # progress per sample that still counts as "moving"
+FROZEN_EPS_M = 0.1        # world-position change below this = a stopped/frozen car (off-line)
 RETIRE_TAIL_S = 30.0      # must be parked this long, through to the end, to count as retired (OUT)
 
 
@@ -110,10 +111,17 @@ def _display_names(config_path: str | None, race: dict | None):
     return out
 
 
-def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_sample: int):
+def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_sample: int,
+                  crossings: list[int]):
     """Windowed projection + geometric unwrap across the sample frames. Off-line samples
-    (pit/teleport) freeze progress. Returns (u_list, online_list); u before seed is None-filled
-    then back-filled with the seed value so pre-race ordering can still use raw position."""
+    (pit/teleport) freeze progress.
+
+    Pit resets are the tricky case: the car vanishes off the racing line, then reappears earlier
+    on the lap (the pit exit) having *not* crossed S/F. Two things would otherwise go wrong — the
+    big jump in track position reads as a lap wrap, and the "progress only ever increases" clamp
+    pins the car at its pre-pit position until it drives back there. So on every rejoin we re-anchor
+    the lap count to the car's genuine S/F crossings and let progress step *back* to where the car
+    actually is. Returns (u_list, online_list); pre-seed samples share the seed value for the grid."""
     L = cl.length
     n = len(samples_frames)
     u = [0.0] * n
@@ -122,50 +130,53 @@ def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_samp
     wraps = 0
     last_u = 0.0
     nf = len(car.x)
+    was_online = False   # first on-track sample (grid, or a rejoin) anchors laps from crossings
+    launched = False     # cars sit still on the grid at the green — don't call that "stopped"
+    px = pz = None
     for i in range(seed_sample, n):
         f = samples_frames[i]
         if f >= nf:                      # car left the session before the replay ended
             online[i] = False
             u[i] = last_u
+            was_online = False
+            px = pz = None
             continue
         x, z = car.x[f], car.z[f]
+        moved = px is not None and (abs(x - px) >= FROZEN_EPS_M or abs(z - pz) >= FROZEN_EPS_M)
+        if moved:
+            launched = True
+        # once moving, a car whose world position stops changing is stopped (pit reset held off-line,
+        # parked, or a recording freeze) — it isn't making progress, so don't let its frozen arc
+        # rank it. The initial grid hold at the green isn't "stopped", so wait until it has launched.
+        frozen = launched and px is not None and not moved
+        px, pz = x, z
         s, dist = cl.project(x, z, around=prev_s, window=40.0)
         if dist > 5.0:                        # window lost lock (or off-line): re-acquire globally
             gs, gd = cl.project(x, z, around=None)
             if gd < dist:
                 s, dist = gs, gd
-        if dist > OFFLINE_DIST_M:
+        if dist > OFFLINE_DIST_M or frozen:
             online[i] = False
-            u[i] = last_u                     # genuine pit/teleport: freeze progress
+            u[i] = last_u                     # pit/teleport/parked: freeze progress
+            was_online = False
             continue
-        if prev_s is not None and s < prev_s - L / 2:
+        if not was_online:
+            wraps = bisect.bisect_right(crossings, f)   # trust real crossings, not the position jump
+        elif prev_s is not None and s < prev_s - L / 2:
             wraps += 1                         # forward wrap across S/F
         elif prev_s is not None and s > prev_s + L / 2:
             wraps -= 1                         # backward blip (rare); undo
+        val = wraps * L + s
+        if was_online and val < last_u:        # clamp sub-metre noise / spins, but NOT a pit rejoin
+            val = last_u
         prev_s = s
-        last_u = wraps * L + s
-        u[i] = last_u
-    # Progress is non-decreasing by design (you can't un-drive the track); clamp sub-metre
-    # projection noise and brief spins so ordering and gaps never invert.
-    for i in range(seed_sample + 1, n):
-        if u[i] < u[i - 1]:
-            u[i] = u[i - 1]
+        last_u = val
+        u[i] = val
+        online[i] = True
+        was_online = True
     for i in range(seed_sample):
         u[i] = u[seed_sample] if n > seed_sample else 0.0
     return u, online
-
-
-def _anchor(track: CarTrack, samples_frames: list[int], cl: Centerline):
-    """Shift progress so the car's first S/F crossing == 0 (grid sits at negative progress, and
-    every car shares one scale: u = laps_completed*L + arc). A car that never crosses (a lap-1
-    retirement) is anchored by L — the value the first crossing would have had — so it still
-    compares correctly against everyone else."""
-    if track.crossings:
-        j = min(max(bisect.bisect_left(samples_frames, track.crossings[0]), 0), len(track.u) - 1)
-        off = track.u[j]
-    else:
-        off = cl.length
-    track.u = [v - off for v in track.u]
 
 
 def _gap_ms(ahead: CarTrack, times_ms: list[float], i: int, target_u: float):
@@ -176,9 +187,18 @@ def _gap_ms(ahead: CarTrack, times_ms: list[float], i: int, target_u: float):
         return 0.0     # follower is level with / just ahead of this car (a live overtake) — show 0
     if target_u <= u[0]:
         return None    # this car's tracked history doesn't reach that far back yet (opening laps)
-    lo = bisect.bisect_left(u, target_u, 0, i + 1)  # u is non-decreasing over [0, i]
-    if lo <= 0:
+    lo = bisect.bisect_left(u, target_u, 0, i + 1)  # u is non-decreasing except at pit resets
+    if lo <= 0 or lo > i:
         return None
+    if not (u[lo - 1] <= target_u <= u[lo]):
+        # a pit reset stepped this car back, so u isn't globally sorted and the bisect landed in a
+        # stale segment — walk back from now to the most recent forward crossing of target_u
+        j = i
+        while j > 0 and u[j] >= target_u:
+            j -= 1
+        lo = j + 1
+        if lo <= 0 or lo > i:
+            return None
     u0, u1 = u[lo - 1], u[lo]
     t0, t1 = times_ms[lo - 1], times_ms[lo]
     frac = 0.0 if u1 == u0 else (target_u - u0) / (u1 - u0)
@@ -244,8 +264,10 @@ def prepare(replay: Replay, race: dict | None, config_path: str | None, hz: int)
             slot=car.slot, name=name_map.get(car.driver_name, car.driver_name),
             raw=car.driver_name, model=car.car_id, crossings=crossings, disp_laps=disp_laps,
         )
-        t.u, t.online = _car_progress(car, cl, frames, seed)
-        _anchor(t, frames, cl)
+        t.u, t.online = _car_progress(car, cl, frames, seed, crossings)
+        # progress is already on one shared scale (u = laps*L + arc, laps from genuine crossings),
+        # so no per-car anchoring — that shifted each car by its own first crossing and skewed
+        # ordering for cars whose first crossing was late or irregular (pit resets).
         tracks.append(t)
 
     by_slot = {t.slot: t for t in tracks}
