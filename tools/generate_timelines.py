@@ -24,6 +24,7 @@ import argparse
 import json
 import re
 import sys
+from fnmatch import fnmatch
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -154,6 +155,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--races")
     ap.add_argument("--config")
     ap.add_argument("--hz", type=int, default=10)
+    ap.add_argument("--match", help="only replays whose filename matches this glob, "
+                                    "e.g. --match \"Season24a*\" (case-insensitive)")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv[1:])
@@ -189,7 +192,11 @@ def main(argv: list[str]) -> int:
             pass
 
     files = sorted(replays.rglob("*.acreplay"))
-    print(f"replays: {replays}  ({len(files)} found)")
+    if a.match:
+        pat = a.match.lower()
+        files = [f for f in files if fnmatch(f.name.lower(), pat)]
+    print(f"replays: {replays}  ({len(files)} found"
+          f"{f', matching {a.match!r}' if a.match else ''})")
     print(f"out:     {out}")
     print(f"races:   {races_dir or '(none — replay-only)'}"
           f"{f' ({len(jindex)} RACE.json indexed)' if races_dir else ''}\n")

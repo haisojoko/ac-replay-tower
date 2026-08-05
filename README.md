@@ -42,23 +42,28 @@ that doesn't have one yet, drops it into the installed app's `timelines/` folder
 `index.json` the app uses to match a replay to its timeline:
 
 ```sh
-# New replays since last time — builds only the missing ones:
-python tools/generate_timelines.py --races "<...>/cup-racing-race-processor/inbox" --config "<...>/config.json"
+# This week's races only — scope by filename so the messy replay folder's junk
+# (loose Race1/2/3, CM auto-saves like AC_040826-*) is ignored:
+python tools/generate_timelines.py --match "Season24aRound1*" --races "<...>/inbox" --config "<...>/config.json"
 
-# Or scope to one round/season:
-python tools/generate_timelines.py --replays "<...>/replay/Season23"
+# Preview first (no writes) — shows each replay and the RACE.json it matched:
+python tools/generate_timelines.py --match "Season24aRound1*" --dry-run
 ```
 
+- **`--match "<glob>"`** builds only replays whose filename matches (case-insensitive). AC saves
+  replays loose in one folder — often with duplicates (a named `Season24aRound1Race1` **and** a
+  CM auto-saved `AC_040826-*` of the same session) — so scoping to the round you just ran keeps the
+  `timelines/` folder clean. Without it, the whole replay tree is scanned.
 - The replay folder and installed-app `timelines/` folder are auto-detected (AC's Documents replay
   dir; the app via your Steam library). Override with `--replays` / `--out` if needed. Paths you
-  pass are remembered in `tools/generate.local.json`, so afterwards it's just
-  `python tools/generate_timelines.py`.
-- `--races` is optional and can point at the whole `inbox/` (all seasons): each replay is
-  auto-matched to its server `RACE.json` (track + roster + closest session time) for exact lap times
-  and league names; without it, every replay still builds **replay-only** (raw names, lap times
-  accurate to ~30 ms). Not every replay needs a server JSON.
-- Already-built timelines are skipped, so re-running after a new race week is cheap — it only
-  builds the new replays. Add `--dry-run` to preview matches, `--force` to rebuild.
+  pass are remembered in `tools/generate.local.json`.
+- `--races` points at the whole `inbox/` (all seasons): each replay is auto-matched to its server
+  `RACE.json` (track + roster + closest session time) for exact lap times and league names; without
+  it, a replay still builds **replay-only** (raw names, lap times accurate to ~30 ms). Not every
+  replay needs a server JSON.
+- Already-built timelines are skipped, so re-running is cheap. `--dry-run` previews, `--force`
+  rebuilds. A restarted/truncated replay with no complete lap is reported as a clean `skip`, not a
+  failure. Building 4 timed races takes ~2 min; shorter sprint rounds are quicker.
 
 > Future idea: have the CSP app generate a missing timeline itself on load (either by shelling out
 > to this tool or porting the builder to Lua), so no pre-pass is needed. Deferred for now — the
