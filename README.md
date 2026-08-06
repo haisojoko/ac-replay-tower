@@ -70,6 +70,53 @@ python tools/generate_timelines.py --match "Season24aRound1*" --dry-run
 > builder is Python and parsing the ~190 MB replay in-app is a large, slow job; this one-command
 > pre-pass is the reliable path. See `docs/PLAN.md`.
 
+## Making changes later
+
+The driver names and lap data you see in the tower are **baked into each `tower.json` when it is
+built** — the app just draws them. So any change means: edit, then re-build, then reload the app.
+
+### Rename a driver
+
+1. Open `cup-racing-race-processor/config.json` and add the driver to `driverAliases` — their
+   **replay name** on the left, the **name to show** on the right:
+
+   ```json
+   "driverAliases": {
+     "Sol": "Ben"
+   }
+   ```
+
+   The replay name is the `raw` value in a `tower.json`'s `meta.cars` (it's their in-game handle).
+   This override wins over everything else.
+
+2. Re-build the races that driver appears in (next section) with `--force`.
+
+### Re-build the tower files
+
+Every command writes into the installed app's `timelines/` folder and refreshes its `index.json`.
+Add **`--force`** to rebuild files that already exist (e.g. after a name change); without it,
+races that are already built are skipped. Add **`--dry-run`** to preview without writing anything.
+
+```sh
+# A new race week — build just the round you ran (--races/--config are remembered after the first run):
+python tools/generate_timelines.py --replays "<AC replay folder>" --match "Season25Round1*"
+
+# After a name/config change — rebuild the affected races:
+python tools/generate_timelines.py --replays "<AC replay folder>" --match "Season24a*" --force
+```
+
+To rebuild **every** season (e.g. after a change that affects all races), loop the season folders,
+then the loose top-level replays:
+
+```sh
+for S in Season4 Season5 Season6 ... Season23; do
+  python tools/generate_timelines.py --replays "<AC replay folder>/$S" --force
+done
+python tools/generate_timelines.py --replays "<AC replay folder>" --match "Season24a*" --force
+```
+
+When it finishes, **reload the ReplayTower app in-game** (or restart AC) to pick up the changes.
+
 ## Development
 
 The probe can be smoke-tested off the gaming PC against mocked CSP APIs:
