@@ -68,7 +68,8 @@ local settings = ac.storage({
   gapLeader = false,   -- gap column shows gap-to-leader instead of interval
   scale = 1.0,         -- master scale
   refreshMs = 500,     -- delta-refresh hold for the gap numbers
-  rows = 16,           -- max rows shown
+  maxRows = 24,        -- max rows shown (24 = a full AC grid; renamed from `rows`, whose stored
+                       -- value capped existing installs at 16 and hid the back of a big field)
   locked = false,      -- broadcast-overlay lock
 })
 
@@ -423,7 +424,7 @@ local function drawTower()
   -- rows
   local posX, posW = 5 * sc, 26 * sc
   local nameX = posX + posW + 9 * sc
-  local shown = math.min(#rows, settings.rows)
+  local shown = math.min(#rows, settings.maxRows)
   for rank = 1, shown do
     local row = rows[rank]
     local car = math.floor(row[1])
@@ -524,6 +525,13 @@ local function drawControls()
   if ui.button('-##d') then settings.refreshMs = math.max(200, settings.refreshMs - 200) end
   ui.sameLine(0, 4)
   if ui.button('+##d') then settings.refreshMs = math.min(2000, settings.refreshMs + 200) end
+  ui.sameLine(0, 14)
+  -- rows shown (a full grid can exceed the window; lower this for a top-N broadcast look)
+  ui.text(string.format('rows %d', settings.maxRows))
+  ui.sameLine(0, 6)
+  if ui.button('-##r') then settings.maxRows = math.max(5, settings.maxRows - 1) end
+  ui.sameLine(0, 4)
+  if ui.button('+##r') then settings.maxRows = math.min(32, settings.maxRows + 1) end
   ui.sameLine(0, 14)
   ui.textColored('right-click: lock', C.ink3)
   ui.separator()
