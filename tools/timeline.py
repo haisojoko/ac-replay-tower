@@ -49,6 +49,7 @@ HYST_SUSTAIN_S = 1.0      # ... held for ~1 s ...
 FORCE_CLEAR_M = 15.0      # ... but a >15 m separation reorders immediately (not a battle)
 MOVE_EPS_M = 0.5          # progress per sample that still counts as "moving"
 RETIRE_TAIL_S = 30.0      # must be parked this long, through to the end, to count as retired (OUT)
+REJOIN_LAP_LOOKAHEAD = 40 # frames after a rejoin a genuine S/F crossing may still register
 
 
 @dataclass
@@ -110,29 +111,43 @@ def _display_names(config_path: str | None, race: dict | None):
     return out
 
 
-def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_sample: int):
+def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_sample: int,
+                  crossings: list[int] | None = None):
     """Windowed projection + geometric unwrap across the sample frames. Off-line samples
     (pit/teleport, from a large jump off the racing line) freeze progress.
 
-    The pit-reset fix is deliberately light: while a car is off-line we drop the stale arc
-    reference, so when it rejoins at the pit exit the discontinuous jump in track position isn't
-    read as completing a lap, and we let progress step *back* to where the car actually rejoined
-    (a reset moves it earlier on the lap). The lap count itself is left to the geometric unwrap so
-    a clean car's ordering is never touched. Returns (u_list, online_list); pre-seed samples share
-    the seed value for the grid."""
+    While a car is off-line we drop the stale arc reference, so rejoining at the pit exit isn't
+    read as completing a lap, and progress may step *back* to where the car actually rejoined
+    (a reset moves it earlier on the lap). What the geometric unwrap CANNOT see is a lap boundary
+    crossed while the car was off-line: it resumes on a stale `wraps` and silently loses a lap.
+    Where the reference line makes cars drop off once a lap that compounds, until a car with five
+    genuine laps reads 0.1. So on rejoin, advance `wraps` by the number of real S/F crossings
+    recorded during the gap. It is a *relative* correction, so the car keeps whatever frame it was
+    already in (the absolute frame is settled afterwards by _rebase_to_lap_frame), and a pit reset
+    -- which records no crossing -- still steps back inside the same lap.
+
+    Returns (u_list, online_list); pre-seed samples share the seed value for the grid."""
     L = cl.length
     n = len(samples_frames)
     u = [0.0] * n
     online = [True] * n
     prev_s = None
+    last_s = None                             # last ON-LINE arc, survives an off-line gap
     wraps = 0
     last_u = 0.0
+    laps_at_drop = None                       # crossing count when the car went off-line
     nf = len(car.x)
+
+    def _laps_by(frame: int) -> int:
+        return bisect.bisect_right(crossings, frame) if crossings else 0
+
     for i in range(seed_sample, n):
         f = samples_frames[i]
         if f >= nf:                      # car left the session before the replay ended
             online[i] = False
             u[i] = last_u
+            if prev_s is not None:
+                laps_at_drop = _laps_by(f)
             prev_s = None
             continue
         x, z = car.x[f], car.z[f]
@@ -144,9 +159,23 @@ def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_samp
         if dist > OFFLINE_DIST_M:
             online[i] = False
             u[i] = last_u                     # pit/teleport: freeze progress, drop the stale ref
+            if prev_s is not None:
+                laps_at_drop = _laps_by(f)
             prev_s = None
             continue
         rejoin = prev_s is None               # grid, or first sample back from off-line
+        if rejoin and laps_at_drop is not None:
+            wraps += _laps_by(f) - laps_at_drop    # laps completed while the car was unseen
+            laps_at_drop = None
+            # A car can also rejoin having just wrapped the arc: it ran wide approaching the line,
+            # dropped off, and came back at s~0. The wrap check below is skipped on a rejoin, so
+            # `wraps` would stay stale and progress collapse by a lap. Trust it only when a genuine
+            # crossing lands right about now -- the detector registers it a few frames AFTER the
+            # rejoin -- which a pit reset (teleport, no crossing) never produces.
+            if last_s is not None and s < last_s - L / 2 and crossings:
+                j = bisect.bisect_left(crossings, f)
+                if j < len(crossings) and crossings[j] - f <= REJOIN_LAP_LOOKAHEAD:
+                    wraps += 1
         if not rejoin and s < prev_s - L / 2:
             wraps += 1                         # forward wrap across S/F
         elif not rejoin and s > prev_s + L / 2:
@@ -155,11 +184,67 @@ def _car_progress(car: Car, cl: Centerline, samples_frames: list[int], seed_samp
         if not rejoin and val < last_u:        # clamp sub-metre noise / spins, but NOT a pit rejoin
             val = last_u
         prev_s = s
+        last_s = s
         last_u = val
         u[i] = val
     for i in range(seed_sample):
         u[i] = u[seed_sample] if n > seed_sample else 0.0
     return u, online
+
+
+def _rebase_to_lap_frame(tracks: list[CarTrack], frames: list[int], L: float, seed: int) -> None:
+    """Put every car's progress on ONE absolute scale: u = laps_completed * L + arc.
+
+    `_car_progress` unwraps geometrically from wraps=0 at each car's first tracked sample, so two
+    cars' `u` are only comparable if both were on the same side of the centerline's origin when
+    tracking began. On a rolling start — or any grid that straddles s=0 — they are not: cars a few
+    metres apart take a different number of lap-1 wraps and end up a full L apart in `u` for the
+    rest of the race. The lapped test then reports the cars that did NOT take the extra wrap as
+    "+1 L" the whole way, even though their own crossing-based lap count matches the leader's.
+
+    The anchor is a majority vote, not a single sample: at every tracked sample the car's whole-lap
+    index (u // L) should equal its completed-crossing count, so the offset between them is the
+    correction. A single-sample anchor is fragile because the geometric S/F crossing and the
+    centerline's own s=0 are metres apart, so samples right at a crossing disagree by one; taking
+    the most common offset across the whole race ignores those boundary blips. Only integer
+    multiples of L are applied, so within-lap shape and ordering are untouched.
+    """
+    for t in tracks:
+        if not t.u or not t.crossings:
+            continue                                   # no completed lap: handled in the pass below
+        votes: dict[int, int] = {}
+        for i in range(seed, len(frames)):             # from the green; pre-seed is padding
+            if not t.online[i]:
+                continue
+            laps_done = bisect.bisect_right(t.crossings, frames[i])
+            k = laps_done - int(t.u[i] // L)
+            votes[k] = votes.get(k, 0) + 1
+        if not votes:
+            continue
+        k = max(votes.items(), key=lambda kv: kv[1])[0]
+        if k:
+            t.u = [x + k * L for x in t.u]
+
+    # Cars whose S/F crossings never reconstructed (detection can fail on a car that pits early or
+    # leaves the racing line at the line) have no anchor above, so they keep whatever frame the
+    # geometric unwrap gave them. Left alone, such a car can sit a full lap ahead in `u` and rank as
+    # a phantom leader — which reports the entire rest of the field as "+1 L". Align it to the pack
+    # at its first tracked sample: with no completed lap it cannot genuinely be a lap clear of the
+    # anchored cars, so any whole-lap difference there is a frame error.
+    anchored = [t for t in tracks if t.u and t.crossings]
+    for t in tracks:
+        if not t.u or t.crossings:
+            continue
+        i0 = next((i for i in range(seed, len(frames)) if t.online[i]), None)
+        if i0 is None:
+            continue
+        peers = sorted(o.u[i0] for o in anchored if o.online[i0])
+        if not peers:
+            continue
+        ref = peers[len(peers) // 2]                   # median: robust to a strung-out field
+        k = -round((t.u[i0] - ref) / L)
+        if k:
+            t.u = [x + k * L for x in t.u]
 
 
 def _gap_ms(ahead: CarTrack, times_ms: list[float], i: int, target_u: float):
@@ -247,11 +332,13 @@ def prepare(replay: Replay, race: dict | None, config_path: str | None, hz: int)
             slot=car.slot, name=name_map.get(car.driver_name, car.driver_name),
             raw=car.driver_name, model=car.car_id, crossings=crossings, disp_laps=disp_laps,
         )
-        t.u, t.online = _car_progress(car, cl, frames, seed)
-        # progress is already on one shared scale (u = laps*L + arc, laps from genuine crossings),
-        # so no per-car anchoring — that shifted each car by its own first crossing and skewed
-        # ordering for cars whose first crossing was late or irregular (pit resets).
+        t.u, t.online = _car_progress(car, cl, frames, seed, crossings)
         tracks.append(t)
+
+    # _car_progress unwraps each car from wraps=0 independently, which is NOT a shared scale when
+    # the grid straddles the centerline origin. Re-base everyone onto u = laps*L + arc so the
+    # lapped test compares like with like. Whole-lap shifts only — ordering within a lap is intact.
+    _rebase_to_lap_frame(tracks, frames, cl.length, seed)
 
     by_slot = {t.slot: t for t in tracks}
     race_laps = (race or {}).get("RaceLaps") or max((len(t.crossings) for t in tracks), default=0)
