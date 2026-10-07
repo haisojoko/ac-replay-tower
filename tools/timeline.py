@@ -49,6 +49,8 @@ HYST_SUSTAIN_S = 1.0      # ... held for ~1 s ...
 FORCE_CLEAR_M = 15.0      # ... but a >15 m separation reorders immediately (not a battle)
 MOVE_EPS_M = 0.5          # progress per sample that still counts as "moving"
 RETIRE_TAIL_S = 30.0      # must be parked this long, through to the end, to count as retired (OUT)
+LATE_LAP_TOL_MS = 4000    # how close a car's trailing lap timer must be to the server's final
+                          # lap time to credit a crossing the recording stopped just short of
 REJOIN_LAP_LOOKAHEAD = 40 # frames after a rejoin a genuine S/F crossing may still register
 
 
@@ -62,6 +64,8 @@ class CarTrack:
     u: list[float] = field(default_factory=list)          # unwrapped progress (m), per sample
     online: list[bool] = field(default_factory=list)
     crossings: list[int] = field(default_factory=list)     # crossing frame indices
+    moving: list[bool] = field(default_factory=list)       # progress advancing, per sample
+    laps_at: list[int] = field(default_factory=list)       # crossings completed, per sample
     disp_laps: list[int] = field(default_factory=list)     # displayed lap times (ms), in order
     fin_sample: int | None = None                          # sample index of final crossing
     retired_from: int | None = None                        # sample it parked for good (never OUT if None)
@@ -325,9 +329,22 @@ def prepare(replay: Replay, race: dict | None, config_path: str | None, hz: int)
         name = slot_names.get(car.slot, car.driver_name)
         laps = reconstruct(car, iv, rs_ms)
         crossings = [lp.frame for lp in laps]
-        # displayed lap times: server JSON exact when present, else reconstructed
         srv = disp.get(name, [])
-        disp_laps = [srv[k] if k < len(srv) else laps[k].time_ms for k in range(len(laps))]
+        # A crossing is only visible when the lap timer RESETS, so a car that takes the flag after
+        # the last recorded frame loses that lap entirely -- its timer is still climbing when the
+        # recording stops. The server knows the lap happened, so credit it at the car's last frame
+        # instead of showing the car a lap short all race (which also cost it a place and left it
+        # flagged a lap down). Deliberately narrow: the server must claim exactly one lap more, the
+        # car must still be present at the end, and its trailing timer must have all but reached
+        # that lap's server time -- a car that merely left the session early matches none of this.
+        nf = len(car.x)
+        if (srv and len(srv) == len(crossings) + 1 and nf >= frame_count - 2
+                and nf <= len(car.cur_lap_time)
+                and car.cur_lap_time[nf - 1] >= srv[-1] - LATE_LAP_TOL_MS):
+            crossings.append(nf - 1)
+        # displayed lap times: server JSON exact when present, else reconstructed
+        disp_laps = [srv[k] if k < len(srv) else laps[k].time_ms
+                     for k in range(min(len(crossings), max(len(laps), len(srv))))]
         t = CarTrack(
             slot=car.slot, name=name_map.get(car.driver_name, car.driver_name),
             raw=car.driver_name, model=car.car_id, crossings=crossings, disp_laps=disp_laps,
@@ -365,6 +382,18 @@ def prepare(replay: Replay, race: dict | None, config_path: str | None, hz: int)
                 last_move = i
         if last_move < n - tail:           # stopped, and stayed stopped to the end
             t.retired_from = last_move + 1
+
+    # Per-sample lap count and "is it actually moving", for the ordering rule below. A car that
+    # pits, spins or parks keeps its last progress value, and that stale number otherwise holds it
+    # ahead of cars on the same lap visibly driving past -- in one race a car sat in the pits as the
+    # tower's LEADER for 87 s, which also made every gapLeader measure from a stopped car.
+    mv_win = max(1, int(0.8 * hz))
+    for t in tracks:
+        t.laps_at = [bisect.bisect_right(t.crossings, f) for f in frames]
+        mv = [False] * n
+        for i in range(seed, n):
+            mv[i] = (t.u[i] - t.u[max(seed, i - mv_win)]) > MOVE_EPS_M
+        t.moving = mv
 
     grid_order = _grid_order(tracks, seed)
     result_order = None
@@ -474,7 +503,19 @@ def _order_with_hysteresis(tracks, by_slot, committed, challenge, i, sustain) ->
         changed = False
         for k in range(len(order) - 1):
             a, b = order[k], order[k + 1]
-            ua, ub = by_slot[a].u[i], by_slot[b].u[i]
+            ta, tb = by_slot[a], by_slot[b]
+            ua, ub = ta.u[i], tb.u[i]
+            # Same lap, one stopped and one driving: the driver takes the place regardless of the
+            # stopped car's stale progress. Lap count still wins, so a car stopped a lap up keeps
+            # its position; this only reorders cars that are level on laps.
+            if ta.laps_at[i] == tb.laps_at[i] and ta.moving[i] != tb.moving[i]:
+                if tb.moving[i]:                            # b is driving, a is not -> b ahead
+                    order[k], order[k + 1] = b, a
+                    challenge[(a, b)] = 0
+                    changed = True
+                else:
+                    challenge[(a, b)] = 0                   # never drop a moving car behind a stopped one
+                continue
             if ub > ua + FORCE_CLEAR_M:                     # decisive: swap now
                 order[k], order[k + 1] = b, a
                 challenge[(a, b)] = 0
